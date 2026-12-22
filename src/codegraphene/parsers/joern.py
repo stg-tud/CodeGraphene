@@ -4,11 +4,19 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+from typing import TYPE_CHECKING, Union
 
 import networkx as nx
 
 from .base import BaseParser
 from ..core import CodeGraph, Node, Edge, NodeGranularity
+
+if TYPE_CHECKING:
+    from .dot_scanner import RawDotGraph
+
+#: Accepted values for ``JoernParser(dot_backend=...)``.
+DOT_BACKENDS = ("pydot", "scanner")
+
 
 class JoernParser(BaseParser):
     def __init__(
@@ -19,6 +27,7 @@ class JoernParser(BaseParser):
         parse_timeout_seconds: int = 120,
         export_timeout_seconds: int = 120,
         keep_cpg_at: str | None = None,
+        dot_backend: str = "pydot",
     ) -> None:
         """
         :param joern_path:   The command or path to the Joern executable.
@@ -31,13 +40,24 @@ class JoernParser(BaseParser):
                              This lets real interprocedural Joern queries
                              (see `codegraphene.taint.joern_query`) reuse the
                              same CPG later without re-parsing the source.
+        :param dot_backend:  Reader for the Joern DOT export (only used with
+                             export_format="dot"). "pydot" (default) uses
+                             networkx/pydot; "scanner" uses the strict reader
+                             in `dot_scanner.py` for the Joern export subset.
+                             There is no automatic selection and no fallback
+                             between the two.
         """
+        if not isinstance(dot_backend, str) or dot_backend not in DOT_BACKENDS:
+            raise ValueError(
+                f"Unknown dot_backend {dot_backend!r}; expected exactly one of {DOT_BACKENDS!r}."
+            )
         self.joern_path = joern_path
         self.granularity = granularity
         self.export_format = export_format
         self.parse_timeout_seconds = parse_timeout_seconds
         self.export_timeout_seconds = export_timeout_seconds
         self.keep_cpg_at = keep_cpg_at
+        self.dot_backend = dot_backend
 
     def run(self, current_graph=None, **context):
         """Execute Joern parsing with file-path or raw-source inputs."""
@@ -119,6 +139,7 @@ class JoernParser(BaseParser):
                 "export_format": self.export_format,
                 "parse_timeout_seconds": self.parse_timeout_seconds,
                 "export_timeout_seconds": self.export_timeout_seconds,
+                "dot_backend": self.dot_backend,
             }
         )
         return info
@@ -264,7 +285,7 @@ class JoernParser(BaseParser):
     def _load_graph_from_dot(self, dot_file_path: str) -> CodeGraph:
         """Parse a DOT file into a CodeGraph using the configured granularity."""
         print("[JoernParser] Ingesting DOT file into NetworkX...")
-        raw_nx_graph = nx.drawing.nx_pydot.read_dot(dot_file_path)
+        raw_nx_graph = self._read_raw_dot(dot_file_path)
         code_graph = CodeGraph()
 
         self._add_nodes(raw_nx_graph, code_graph)
@@ -272,7 +293,19 @@ class JoernParser(BaseParser):
 
         return code_graph
 
-    def _add_nodes(self, raw_nx_graph: nx.Graph, code_graph: CodeGraph) -> None:
+    def _read_raw_dot(self, dot_file_path: str) -> Union[nx.Graph, "RawDotGraph"]:
+        """Read the raw DOT graph with the configured backend (no fallback).
+
+        Both backends keep attribute values as raw DOT lexemes (outer quotes
+        included); the shared _add_nodes/_add_edges projection follows.
+        """
+        if self.dot_backend == "scanner":
+            from .dot_scanner import scan_dot_file
+
+            return scan_dot_file(dot_file_path)
+        return nx.drawing.nx_pydot.read_dot(dot_file_path)
+
+    def _add_nodes(self, raw_nx_graph: Union[nx.Graph, "RawDotGraph"], code_graph: CodeGraph) -> None:
         for node_id, data in raw_nx_graph.nodes(data=True):
             node = self._parse_node(node_id, data)
             if node is not None:
@@ -300,7 +333,7 @@ class JoernParser(BaseParser):
             line_number=line_number,
         )
 
-    def _add_edges(self, raw_nx_graph: nx.Graph, code_graph: CodeGraph) -> None:
+    def _add_edges(self, raw_nx_graph: Union[nx.Graph, "RawDotGraph"], code_graph: CodeGraph) -> None:
         valid_node_ids = set(code_graph.nx_graph.nodes())
         for u, v, data in raw_nx_graph.edges(data=True):
             if u in valid_node_ids and v in valid_node_ids:
